@@ -18,6 +18,20 @@ interface GoodreadsAutocompleteItem {
   author?: { name?: string }
 }
 
+interface GoodreadsSearchBook {
+  legacyId?: number | string
+  title?: string
+  imageUrl?: string
+  details?: { publicationTime?: number }
+  primaryContributorEdge?: { node?: { name?: string } }
+  secondaryContributorEdges?: {
+    node?: { name?: string } | null
+    role?: string
+  }[]
+}
+
+let buildIdPromise: Promise<string> | null = null
+
 function headers() {
   return { 'User-Agent': USER_AGENT }
 }
@@ -26,15 +40,35 @@ function hiResCover(url: string) {
   return url.replace(/\._[A-Z0-9_]+_\.(jpe?g|png)$/i, '._SL500_.$1')
 }
 
-function stripTags(html: string) {
-  return html
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+async function fetchBuildId() {
+  const res = await fetch(
+    `https://www.goodreads.com/book/popular_by_date/${new Date().getFullYear()}`,
+    { headers: headers(), signal: AbortSignal.timeout(10000) }
+  ).catch(() => null)
+
+  if (!res?.ok) {
+    throw new Error('Failed to reach Goodreads')
+  }
+
+  const html = await res.text()
+  const buildId = html.match(/"buildId":"([^"]+)"/)?.[1]
+
+  if (!buildId) {
+    throw new Error('Failed to resolve Goodreads build id')
+  }
+
+  return buildId
+}
+
+function getBuildId() {
+  if (!buildIdPromise) {
+    buildIdPromise = fetchBuildId().catch(error => {
+      buildIdPromise = null
+      throw error
+    })
+  }
+
+  return buildIdPromise
 }
 
 async function searchAutocomplete(q: string): Promise<ProviderBook[]> {
@@ -70,66 +104,136 @@ async function searchAutocomplete(q: string): Promise<ProviderBook[]> {
     }))
 }
 
-async function searchHtml(
+function decodeNextFlight(html: string) {
+  const chunks: string[] = []
+  const re = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g
+
+  let match: RegExpExecArray | null
+
+  while ((match = re.exec(html))) {
+    try {
+      chunks.push(JSON.parse(`"${match[1]}"`) as string)
+    } catch {
+      // ignore malformed chunks
+    }
+  }
+
+  return chunks.join('')
+}
+
+function extractBookObjects(text: string) {
+  const needle = '{"__typename":"Book",'
+  const books: GoodreadsSearchBook[] = []
+
+  let index = 0
+
+  while ((index = text.indexOf(needle, index)) !== -1) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    let end = index
+
+    for (; end < text.length; end += 1) {
+      const char = text[end]
+
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (char === '\\') {
+          escaped = true
+        } else if (char === '"') {
+          inString = false
+        }
+
+        continue
+      }
+
+      if (char === '"') {
+        inString = true
+      } else if (char === '{') {
+        depth += 1
+      } else if (char === '}') {
+        depth -= 1
+
+        if (depth === 0) {
+          end += 1
+          break
+        }
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(text.slice(index, end)) as GoodreadsSearchBook
+
+      if (parsed.legacyId != null) {
+        books.push(parsed)
+      }
+    } catch {
+      // ignore malformed objects
+    }
+
+    index = end
+  }
+
+  return books
+}
+
+function getAuthors(book: GoodreadsSearchBook) {
+  const secondaryAuthors = (book.secondaryContributorEdges ?? [])
+    .filter(edge => !edge.role || edge.role === 'Author')
+    .map(edge => edge.node?.name)
+
+  return [book.primaryContributorEdge?.node?.name, ...secondaryAuthors]
+    .filter((name): name is string => !!name)
+    .filter((name, index, names) => names.indexOf(name) === index)
+    .join(', ')
+}
+
+async function searchNext(
   q: string,
   page: number
 ): Promise<{ totalPages: number; results: ProviderBook[] }> {
-  const url = `https://www.goodreads.com/search?q=${encodeURIComponent(
-    q
-  )}&search_type=books${page > 1 ? `&page=${page}` : ''}`
+  const load = async () => {
+    const buildId = await getBuildId()
 
-  const res = await fetch(url, {
-    headers: headers(),
-    signal: AbortSignal.timeout(10000)
-  }).catch(() => null)
+    return fetch(
+      `https://www.goodreads.com/_next/data/${encodeURIComponent(
+        buildId
+      )}/search.json?q=${encodeURIComponent(q)}&search_type=books${
+        page > 1 ? `&page=${page}` : ''
+      }`,
+      { headers: headers(), signal: AbortSignal.timeout(10000) }
+    ).catch(() => null)
+  }
+
+  let res = await load()
+
+  if (res?.status === 404) {
+    buildIdPromise = null
+    res = await load()
+  }
 
   if (!res?.ok) {
     throw new Error('Failed to reach Goodreads')
   }
 
-  const html = await res.text()
+  const books = extractBookObjects(decodeNextFlight(await res.text()))
 
-  const blocks =
-    html.match(
-      /<tr itemscope itemtype="http:\/\/schema\.org\/Book">[\s\S]*?<\/tr>/g
-    ) ?? []
-
-  const results = blocks
-    .map((block): ProviderBook | null => {
-      const id = block.match(/\/book\/show\/(\d+)/)?.[1]
-
-      if (!id) {
-        return null
-      }
-
-      const title = block.match(
-        /class="bookTitle"[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/
-      )?.[1]
-
-      const authors = block.match(
-        /class="authorName"[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/
-      )?.[1]
-
-      const coverUrl = hiResCover(
-        block.match(/class="bookCover"[^>]*src="([^"]+)"/)?.[1] ?? ''
-      )
-
-      const year =
-        parseInt(block.match(/published\s+(\d{4})/)?.[1] ?? '0', 10) || 0
-
-      return {
-        key: id,
-        title: stripTags(title ?? ''),
-        authors: stripTags(authors ?? ''),
-        publisher: '',
-        year,
-        isbn: '',
-        coverUrl,
-        pageCount: 0,
-        languages: []
-      }
+  const results = books.map(
+    (book): ProviderBook => ({
+      key: String(book.legacyId),
+      title: book.title ?? '',
+      authors: getAuthors(book),
+      publisher: '',
+      year: book.details?.publicationTime
+        ? new Date(book.details.publicationTime).getFullYear()
+        : 0,
+      isbn: '',
+      coverUrl: hiResCover(book.imageUrl ?? ''),
+      pageCount: 0,
+      languages: []
     })
-    .filter((item): item is ProviderBook => item !== null)
+  )
 
   return {
     totalPages: results.length >= PER_PAGE ? page + 1 : page,
@@ -149,7 +253,7 @@ export async function searchGoodreads(
     return { totalPages: 1, results: autocomplete }
   }
 
-  return searchHtml(q, parsedPage)
+  return searchNext(q, parsedPage)
 }
 
 interface GoodreadsApolloEntry {
