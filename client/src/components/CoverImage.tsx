@@ -10,7 +10,7 @@ function CoverImage({
       alt=""
       aspectRatio="148 / 210"
       bg={surface.light}
-      fallback="tabler:book"
+      fallbackIcon="tabler:book"
       fit="cover"
       height="min-content"
       overflow="hidden"

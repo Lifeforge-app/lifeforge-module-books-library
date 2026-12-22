@@ -56,7 +56,7 @@ function SearchResultItem({
       <Image
         alt=""
         bg={{ base: 'bg-200', dark: 'bg-800' }}
-        fallback="tabler:book"
+        fallbackIcon="tabler:book"
         fit="cover"
         flexShrink="0"
         height="11rem"
