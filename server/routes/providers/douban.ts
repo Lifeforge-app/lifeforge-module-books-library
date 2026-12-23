@@ -230,7 +230,6 @@ export const cover = forge
   .query({
     description: 'Proxy a Douban cover image',
     noAuth: true,
-    encrypted: false,
     rateLimit: false,
     input: {
       query: z.object({ url: z.string() })
