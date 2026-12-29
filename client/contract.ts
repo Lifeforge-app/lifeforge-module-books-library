@@ -108,6 +108,7 @@ export interface EndpointEntriesCreate_InputBody {
   page_count?: number;
   collection?: string;
   formats?: ("ebook" | "physical")[];
+  thumbnailUrl?: string;
 }
 export interface EndpointEntriesGetEpubMetadata {
   method: "post";
@@ -291,6 +292,7 @@ export interface EndpointEntriesUpdate_InputBody {
   page_count?: number;
   collection?: string;
   formats?: ("ebook" | "physical")[];
+  thumbnailUrl?: string;
 }
 export interface EndpointEntriesUpdate_OutputOK {
   id: string;

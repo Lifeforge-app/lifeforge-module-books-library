@@ -1,8 +1,12 @@
+import { guardedFetch } from 'guarded-fetch'
+
 import type { FileStorage, StagedFile } from '@lifeforge/file-storage'
 import type EPub from 'epub2'
 
 const IMAGE_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
+
+const MAX_COVER_BYTES = 5 * 1024 * 1024
 
 function imageFetchHeaders(url: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -21,11 +25,57 @@ type ThumbnailSource =
   | { kind: 'generated'; file: File }
   | { kind: 'url'; url: string }
 
+async function readResponseWithLimit(
+  res: Response,
+  maxBytes: number
+): Promise<Buffer | null> {
+  const contentLength = Number(res.headers.get('content-length') ?? 0)
+
+  if (contentLength > maxBytes) {
+    return null
+  }
+
+  if (!res.body) {
+    return Buffer.from(await res.arrayBuffer())
+  }
+
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+
+      if (done) break
+
+      total += value.byteLength
+
+      if (total > maxBytes) {
+        await reader.cancel()
+
+        return null
+      }
+
+      chunks.push(value)
+    }
+
+    return Buffer.concat(chunks)
+  } catch {
+    await reader.cancel().catch(() => {})
+
+    return null
+  }
+}
+
 async function fetchImageUpload(url: string) {
   try {
-    const res = await fetch(url, {
+    const res = await guardedFetch(url, {
       headers: imageFetchHeaders(url),
-      signal: AbortSignal.timeout(10000)
+      timeoutMs: 10_000,
+      maxRedirects: 5,
+      signal: AbortSignal.timeout(10_000),
+      opaqueErrors: true
     })
 
     const mimeType = res.headers.get('content-type') ?? 'image/jpeg'
@@ -34,8 +84,14 @@ async function fetchImageUpload(url: string) {
       return null
     }
 
+    const buffer = await readResponseWithLimit(res, MAX_COVER_BYTES)
+
+    if (!buffer) {
+      return null
+    }
+
     return {
-      buffer: Buffer.from(await res.arrayBuffer()),
+      buffer,
       originalName: `cover.${mimeType.split('/')[1] || 'jpg'}`,
       mimeType
     }
@@ -78,14 +134,16 @@ async function saveThumbnailSource(
 }
 
 /**
- * Resolves the `thumbnail` request value - `'keep' | 'removed' | <url> | <file>`
- * - into the thumbnail key to persist, or `undefined` to leave it unchanged.
+ * Resolves the `thumbnail` request value - `'keep' | 'removed' | <file>` - and
+ * optional `thumbnailUrl` into the thumbnail key to persist, or `undefined` to
+ * leave it unchanged.
  */
 export async function resolveThumbnail(
   storage: FileStorage,
   thumbnail: StagedFile | string | undefined,
   currentKey: string | undefined,
-  generatedThumbnail: File | undefined
+  generatedThumbnail: File | undefined,
+  thumbnailUrl?: string
 ): Promise<string | undefined> {
   if (thumbnail === 'removed') {
     await storage.save({ file: 'removed', currentKey })
@@ -93,11 +151,22 @@ export async function resolveThumbnail(
     return ''
   }
 
+  if (thumbnailUrl !== undefined) {
+    return (
+      (await saveThumbnailSource(
+        storage,
+        { kind: 'url', url: thumbnailUrl },
+        currentKey
+      )) ?? undefined
+    )
+  }
+
   if (thumbnail !== undefined && thumbnail !== 'keep') {
-    const source: ThumbnailSource =
-      typeof thumbnail === 'string'
-        ? { kind: 'url', url: thumbnail }
-        : { kind: 'file', file: thumbnail }
+    if (typeof thumbnail === 'string') {
+      return undefined
+    }
+
+    const source: ThumbnailSource = { kind: 'file', file: thumbnail }
 
     return (await saveThumbnailSource(storage, source, currentKey)) ?? undefined
   }

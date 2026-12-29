@@ -384,7 +384,12 @@ function ModifyBookModal({
       formats: formData.formats
     }
 
-    const thumbnail = convertFormFileFieldData(formData.thumbnail)
+    const thumbnailUrl =
+      formData.thumbnail.type === 'url' ? formData.thumbnail.url : undefined
+    const thumbnail =
+      formData.thumbnail.type === 'url'
+        ? undefined
+        : convertFormFileFieldData(formData.thumbnail)
     const bookFile =
       formData.file.type === 'upload' ? formData.file.file : undefined
 
@@ -392,7 +397,8 @@ function ModifyBookModal({
       await updateMutation.mutateAsync({
         ...base,
         file: bookFile,
-        thumbnail
+        thumbnail,
+        thumbnailUrl
       })
 
       return
@@ -401,7 +407,8 @@ function ModifyBookModal({
     await createMutation.mutateAsync({
       ...base,
       file: bookFile,
-      thumbnail
+      thumbnail,
+      thumbnailUrl
     })
   }
 

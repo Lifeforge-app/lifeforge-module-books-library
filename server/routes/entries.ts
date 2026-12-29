@@ -30,7 +30,8 @@ const bookInputDto = z.object({
   year_published: z.number().optional(),
   page_count: z.number().optional(),
   collection: z.string().optional(),
-  formats: z.array(z.enum(['ebook', 'physical'])).optional()
+  formats: z.array(z.enum(['ebook', 'physical'])).optional(),
+  thumbnailUrl: z.url().optional()
 })
 
 export const list = forge
@@ -191,7 +192,8 @@ export const create = forge
         storage,
         thumbnail,
         undefined,
-        extracted?.generatedThumbnail
+        extracted?.generatedThumbnail,
+        body.thumbnailUrl
       )
 
       await db.insert(bookEntries).values({
@@ -278,7 +280,8 @@ export const update = forge
         storage,
         thumbnail,
         existing.thumbnail || undefined,
-        extracted?.generatedThumbnail
+        extracted?.generatedThumbnail,
+        body.thumbnailUrl
       )
 
       const [updated] = await db
