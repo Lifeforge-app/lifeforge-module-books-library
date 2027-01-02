@@ -1,6 +1,7 @@
 import z from 'zod'
 
 import forge from '../../forge'
+import { doubanCoverService } from '../../utils/cover'
 
 import type { ProviderBook, ProviderSearchResult } from './types'
 
@@ -229,57 +230,31 @@ export const detail = forge
 export const cover = forge
   .query({
     description: 'Proxy a Douban cover image',
-    noAuth: true,
-    rateLimit: false,
+    isDownloadable: true,
     input: {
       query: z.object({ url: z.string() })
     },
     output: 'custom'
   })
   .callback(async ({ query: { url }, res }) => {
-    let parsed: URL
+    const coverUrl = doubanCoverService.parseUrl(url)
 
-    try {
-      parsed = new URL(url)
-    } catch {
+    if (!coverUrl) {
       res.status(400).end()
 
       return
     }
 
-    const hostname = parsed.hostname
+    const cover = await doubanCoverService.fetch(coverUrl)
 
-    if (
-      hostname !== 'doubanio.com' &&
-      !hostname.endsWith('.doubanio.com') &&
-      hostname !== 'douban.com' &&
-      !hostname.endsWith('.douban.com')
-    ) {
-      res.status(400).end()
-
-      return
-    }
-
-    let upstream: Response | null = null
-
-    for (let attempt = 0; attempt < 3 && !upstream; attempt++) {
-      upstream = await fetch(url, {
-        headers: headers(),
-        signal: AbortSignal.timeout(8000)
-      }).catch(() => null)
-    }
-
-    if (!upstream?.ok) {
+    if (!cover) {
       res.status(502).end()
 
       return
     }
 
-    res.setHeader(
-      'Content-Type',
-      upstream.headers.get('content-type') ?? 'image/jpeg'
-    )
-    res.setHeader('Cache-Control', 'public, max-age=86400')
-
-    res.end(Buffer.from(await upstream.arrayBuffer()))
+    res.setHeader('Content-Type', cover.contentType)
+    res.setHeader('Cache-Control', 'private, max-age=86400')
+    res.setHeader('x-lifeforge-downloadable', 'true')
+    res.status(200).end(cover.data)
   })
