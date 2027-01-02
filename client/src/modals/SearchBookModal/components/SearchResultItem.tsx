@@ -4,7 +4,7 @@ import { usePromiseLoading } from '@lifeforge/api'
 import { Button, Card, Flex, Image, Text, surface } from '@lifeforge/ui'
 
 import { MetaItem, Separator } from '@/components/MetaItem'
-import { forgeAPI } from '@/manifest'
+import useDoubanCover from '@/utils/cover'
 
 import { type BookSearchResult, PROVIDERS } from '../providers'
 
@@ -21,13 +21,7 @@ function SearchResultItem({
 
   const providerLabel = PROVIDERS.find(item => item.value === data.source)?.text
 
-  const coverSrc = data.coverUrl
-    ? data.source === 'douban'
-      ? forgeAPI.providers.douban.cover.input({
-          url: data.coverUrl.replace('/l/', '/m/')
-        }).endpoint
-      : data.coverUrl
-    : ''
+  const coverSrc = useDoubanCover(data.coverUrl || undefined)
 
   const metaItems: {
     key: string

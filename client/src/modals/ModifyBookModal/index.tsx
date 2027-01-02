@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import z from 'zod'
 
@@ -12,9 +12,7 @@ import {
   FormModal,
   ListboxField,
   NumberField,
-  QRCodeScanner,
   TextField,
-  convertFormFileFieldData,
   createDefaultValues,
   fileValueSchema,
   toast,
@@ -22,10 +20,14 @@ import {
 } from '@lifeforge/ui'
 
 import { forgeAPI } from '@/manifest'
+import { isDoubanCoverUrl, makeCoverValue } from '@/utils/cover'
 
-import CoverPickerModal from './CoverPickerModal'
-
-const NEW_LANGUAGE_PREFIX = '__new__:'
+import CoverPickerModal from '../CoverPickerModal'
+import useCoverPreview from './hooks/useCoverPreview'
+import useLanguageOptions from './hooks/useLanguageOptions'
+import useLanguageResolver from './hooks/useLanguageResolver'
+import useScanIsbn from './hooks/useScanIsbn'
+import useSubmitBook from './hooks/useSubmitBook'
 
 export interface BookInitialData {
   id?: string
@@ -59,6 +61,8 @@ const schema = z.object({
   thumbnail: fileValueSchema
 })
 
+export type BookFormData = z.infer<typeof schema>
+
 function ModifyBookModal({
   data: { initialData = {}, detectedLanguages = [] },
   onClose
@@ -76,7 +80,6 @@ function ModifyBookModal({
   const { open } = useModalStore()
   const [detected, setDetected] = useState(detectedLanguages)
   const collectionsQuery = useQuery(forgeAPI.collections.list.queryOptions())
-  const languagesQuery = useQuery(forgeAPI.count.languages.queryOptions())
 
   const handleSuccess = () => {
     queryClient.invalidateQueries({ queryKey: forgeAPI.entries.key })
@@ -109,19 +112,6 @@ function ModifyBookModal({
       })
   )
 
-  const coverPreviewUrl = (url: string) =>
-    url.includes('douban')
-      ? forgeAPI.providers.douban.cover.input({
-          url: url.replace('/l/', '/m/')
-        }).endpoint
-      : url
-
-  const makeCoverValue = (url: string) => ({
-    type: 'url' as const,
-    url,
-    preview: coverPreviewUrl(url)
-  })
-
   const form = useForm({
     defaultValues: {
       ...createDefaultValues(schema),
@@ -144,10 +134,20 @@ function ModifyBookModal({
             preview: forgeAPI.getMedia({ key: initialData.thumbnail })
           }
         : initialData.thumbnailUrl
-          ? makeCoverValue(initialData.thumbnailUrl)
+          ? makeCoverValue(
+              initialData.thumbnailUrl,
+              isDoubanCoverUrl(initialData.thumbnailUrl)
+                ? undefined
+                : initialData.thumbnailUrl
+            )
           : { type: 'empty' as const }
     },
     resolver: zodResolver(schema)
+  })
+
+  const { coverPreviews, setCoverValue } = useCoverPreview({
+    form,
+    initialUrl: initialData.thumbnailUrl
   })
 
   const formats = useWatch({ control: form.control, name: 'formats' })
@@ -163,108 +163,8 @@ function ModifyBookModal({
       }))
     : []
 
-  const ensureMutation = useMutation(
-    forgeAPI.languages.ensure.mutationOptions()
-  )
-
-  const languageOptions = (() => {
-    const libraryLanguages = languagesQuery.data ?? []
-    const options: { text: string; value: string; icon: string }[] = []
-    const seen = new Set<string>()
-
-    for (const item of detected) {
-      const rows = libraryLanguages.filter(row => row.code === item.code)
-
-      if (rows.length > 0) {
-        for (const row of rows) {
-          if (!seen.has(row.id)) {
-            options.push({
-              text: row.name.charAt(0).toUpperCase() + row.name.slice(1),
-              value: row.id,
-              icon: row.icon
-            })
-            seen.add(row.id)
-          }
-        }
-      } else {
-        const value = `${NEW_LANGUAGE_PREFIX}${item.code}`
-
-        if (!seen.has(value)) {
-          options.push({ text: item.name, value, icon: 'tabler:plus' })
-          seen.add(value)
-        }
-      }
-    }
-
-    for (const row of libraryLanguages) {
-      if (!seen.has(row.id)) {
-        options.push({
-          text: row.name.charAt(0).toUpperCase() + row.name.slice(1),
-          value: row.id,
-          icon: row.icon
-        })
-        seen.add(row.id)
-      }
-    }
-
-    return options
-  })()
-
-  const resolveLanguageIds = async (values: string[]) => {
-    const newCodes = [
-      ...new Set(
-        values
-          .filter(value => value.startsWith(NEW_LANGUAGE_PREFIX))
-          .map(value => value.slice(NEW_LANGUAGE_PREFIX.length))
-      )
-    ]
-
-    if (newCodes.length === 0) {
-      return values
-    }
-
-    const created = await ensureMutation.mutateAsync({ codes: newCodes })
-
-    const idByCode = new Map(created.map(lang => [lang.code, lang.id]))
-
-    return [
-      ...new Set(
-        values.map(value =>
-          value.startsWith(NEW_LANGUAGE_PREFIX)
-            ? (idByCode.get(value.slice(NEW_LANGUAGE_PREFIX.length)) ?? value)
-            : value
-        )
-      )
-    ]
-  }
-
-  const pendingLanguageCodes = languages
-    .filter(value => value.startsWith(NEW_LANGUAGE_PREFIX))
-    .join(',')
-
-  useEffect(() => {
-    if (pendingLanguageCodes === '') {
-      return
-    }
-
-    const state = { cancelled: false }
-
-    void (async () => {
-      const resolved = await resolveLanguageIds(form.getValues('languages'))
-
-      if (state.cancelled) {
-        return
-      }
-
-      await queryClient.invalidateQueries({ queryKey: forgeAPI.count.key })
-
-      form.setValue('languages', resolved, { shouldDirty: true })
-    })()
-
-    return () => {
-      state.cancelled = true
-    }
-  }, [pendingLanguageCodes])
+  const languageOptions = useLanguageOptions(detected)
+  const resolveLanguageIds = useLanguageResolver({ form, languages })
 
   const formatOptions = [
     {
@@ -279,138 +179,29 @@ function ModifyBookModal({
     }
   ]
 
-  const scanIsbn = () => {
-    open(QRCodeScanner, {
-      formats: ['linear_codes'],
-      onScanned: async (data: string) => {
-        const isbn = data.trim()
-
-        form.setValue('isbn', isbn, { shouldDirty: true })
-
-        const setCover = (url: string) => {
-          if (url) {
-            form.setValue('thumbnail', makeCoverValue(url), {
-              shouldDirty: true
-            })
-          }
-        }
-
-        try {
-          const search = await queryClient.fetchQuery(
-            forgeAPI.providers.search
-              .input({ q: isbn, page: '1' })
-              .queryOptions()
-          )
-
-          const result = search.results[0]
-
-          if (!result) {
-            toast.error('No book found for this barcode')
-
-            return
-          }
-
-          const detail =
-            result.source === 'openlibrary'
-              ? null
-              : result.source === 'douban'
-                ? await forgeAPI.providers.douban.detail
-                    .input({ id: result.key })
-                    .query()
-                    .catch(() => null)
-                : await forgeAPI.providers.kingstone.detail
-                    .input({ id: result.key })
-                    .query()
-                    .catch(() => null)
-
-          form.setValue('title', detail?.title || result.title, {
-            shouldDirty: true
-          })
-          form.setValue('authors', detail?.authors || result.authors, {
-            shouldDirty: true
-          })
-          form.setValue('publisher', detail?.publisher || result.publisher, {
-            shouldDirty: true
-          })
-          form.setValue('year_published', detail?.year || result.year, {
-            shouldDirty: true
-          })
-          form.setValue('page_count', detail?.pageCount || result.pageCount, {
-            shouldDirty: true
-          })
-          form.setValue('isbn', detail?.isbn || result.isbn || isbn, {
-            shouldDirty: true
-          })
-
-          if (result.source === 'openlibrary') {
-            setDetected(result.languages)
-          }
-
-          setCover(detail?.coverUrl || result.coverUrl)
-        } catch {
-          toast.error('Failed to look up this ISBN')
-        }
-      }
-    })
-  }
+  const scanIsbn = useScanIsbn({
+    form,
+    coverPreviews: coverPreviews.current,
+    setCoverValue,
+    setDetected
+  })
 
   const openCoverPicker = () => {
     open(CoverPickerModal, {
       isbn: isbn || undefined,
       title: title || undefined,
-      onSelect: url => {
-        form.setValue('thumbnail', makeCoverValue(url), { shouldDirty: true })
+      onSelect: async url => {
+        setCoverValue(await coverPreviews.current.resolveValue(url))
       }
     })
   }
 
-  const handleSubmit = async (formData: z.infer<typeof schema>) => {
-    if (formData.formats.includes('ebook') && formData.file.type === 'empty') {
-      throw new Error('An ebook file is required')
-    }
-
-    const languages = await resolveLanguageIds(formData.languages)
-
-    const base = {
-      title: formData.title,
-      authors: formData.authors,
-      publisher: formData.publisher,
-      year_published: formData.year_published,
-      page_count: formData.page_count,
-      edition: formData.edition,
-      isbn: formData.isbn,
-      collection: formData.collection || undefined,
-      languages,
-      formats: formData.formats
-    }
-
-    const thumbnailUrl =
-      formData.thumbnail.type === 'url' ? formData.thumbnail.url : undefined
-    const thumbnail =
-      formData.thumbnail.type === 'url'
-        ? undefined
-        : convertFormFileFieldData(formData.thumbnail)
-    const bookFile =
-      formData.file.type === 'upload' ? formData.file.file : undefined
-
-    if (isEdit) {
-      await updateMutation.mutateAsync({
-        ...base,
-        file: bookFile,
-        thumbnail,
-        thumbnailUrl
-      })
-
-      return
-    }
-
-    await createMutation.mutateAsync({
-      ...base,
-      file: bookFile,
-      thumbnail,
-      thumbnailUrl
-    })
-  }
+  const handleSubmit = useSubmitBook({
+    isEdit,
+    resolveLanguageIds,
+    update: data => updateMutation.mutateAsync(data),
+    create: data => createMutation.mutateAsync(data)
+  })
 
   return (
     <FormModal
